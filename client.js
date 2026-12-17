@@ -26,7 +26,7 @@ window.__ModuleLoader__.load({
         'menu.delete.resident': '该对话仍被界面占用，未能释放；关闭其窗口或重启 DSH 后可删',
         'menu.delete.running': '该对话正在运行中，请先停止',
         'panel.title': '批量删除对话',
-        'panel.sub': '删除的对话将移入系统回收站，可随时还原。',
+        'panel.sub': '删除的对话移入系统回收站，可随时还原；运行中或被置顶的对话会自动跳过。',
         'filter.search': '搜索标题',
         'filter.older.a': '仅显示',
         'filter.older.b': '天前未活跃',
@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
         'action.cancel': '取消',
         'action.close': '关闭',
         'confirm.title': '确认删除',
-        'confirm.trash': '删除后，{n} 个对话将移入系统回收站，可随时还原；运行中的对话会自动跳过。',
+        'confirm.trash': '删除后，{n} 个对话将移入系统回收站，可随时还原；运行中或被置顶的对话会自动跳过。',
         'confirm.go': '确认删除',
         'busy.deleting': '正在删除…',
         'result.title': '执行结果',
@@ -66,7 +66,7 @@ window.__ModuleLoader__.load({
         'days.unit': '天',
         'ws.default': '默认工作区',
         'ws.unknown': '(无路径)',
-        'confirm.runkids': '注意：其中 {n} 个运行中的子会话将被跳过并暂时留下，停止后可再单独清理。',
+        'confirm.runkids': '注意：其中 {n} 个子会话（运行中或置顶）会被跳过并保留，可稍后单独删除。',
         'reason.running': '运行中',
         'reason.active': '界面占用',
         'reason.resident': '未能卸载',
@@ -74,6 +74,7 @@ window.__ModuleLoader__.load({
         'reason.invalid-id': '非法 id',
         'reason.io-error': '磁盘错误',
         'reason.partial': '部分完成',
+        'reason.pinned': '置顶',
       },
       en: {
         'menu.entry': 'Bulk delete',
@@ -83,7 +84,7 @@ window.__ModuleLoader__.load({
         'menu.delete.resident': 'This session is still held by the UI; close its window or restart DSH to delete it',
         'menu.delete.running': 'This session is still running',
         'panel.title': 'Bulk delete sessions',
-        'panel.sub': 'Deleted sessions are moved to the system Recycle Bin and can be restored at any time.',
+        'panel.sub': 'Deleted sessions go to the system Recycle Bin and can be restored at any time; running or pinned sessions are skipped.',
         'filter.search': 'Search title',
         'filter.older.a': 'Idle over',
         'filter.older.b': 'days',
@@ -102,7 +103,7 @@ window.__ModuleLoader__.load({
         'action.cancel': 'Cancel',
         'action.close': 'Close',
         'confirm.title': 'Confirm delete',
-        'confirm.trash': 'The {n} sessions will be moved to the system Recycle Bin and can be restored later; running sessions are skipped.',
+        'confirm.trash': 'The {n} sessions will be moved to the system Recycle Bin and can be restored later; running or pinned sessions are skipped.',
         'confirm.go': 'Delete',
         'busy.deleting': 'Deleting…',
         'result.title': 'Result',
@@ -123,7 +124,7 @@ window.__ModuleLoader__.load({
         'days.unit': 'd',
         'ws.default': 'Default workspace',
         'ws.unknown': '(no path)',
-        'confirm.runkids': ' Note: {n} running child sessions will be skipped and remain until you clean them up after they stop.',
+        'confirm.runkids': ' Note: {n} child sessions (running or pinned) will be skipped and remain — delete them one by one later.',
         'reason.running': 'running',
         'reason.active': 'held by UI',
         'reason.resident': 'not unloaded',
@@ -131,6 +132,7 @@ window.__ModuleLoader__.load({
         'reason.invalid-id': 'invalid id',
         'reason.io-error': 'disk error',
         'reason.partial': 'partial',
+        'reason.pinned': 'pinned',
       },
     };
 
@@ -278,7 +280,7 @@ window.__ModuleLoader__.load({
         const kids = new Map();
         const del = new Set();
         for (const r of rows) {
-          if (r.deletable) del.add(r.sessionId);
+          if (r.deletable && !r.pinned) del.add(r.sessionId);
           const p = r.parentSessionId;
           if (p && p !== r.sessionId && ids.has(p)) {
             const a = kids.get(p) || []; a.push(r.sessionId); kids.set(p, a);
@@ -313,7 +315,7 @@ window.__ModuleLoader__.load({
         return out;
        }, [rows, rowTree, q, useDays, days, onlyArchived, ws, sortDesc]);
 
-      const selectableIds = React.useMemo(() => filtered.filter(r => r.deletable).map(r => r.id || r.sessionId), [filtered]);
+      const selectableIds = React.useMemo(() => filtered.filter(r => r.deletable && !r.pinned).map(r => r.id || r.sessionId), [filtered]);
       const selInView = React.useMemo(() => selectableIds.filter(id => selected.has(id)), [selectableIds, selected]);
       // 实际删除集合 = 勾选项 + 其名下可删的子孙（与宿主端 expandCascade 同规则）
       const effIds = React.useMemo(() => {
@@ -341,7 +343,7 @@ window.__ModuleLoader__.load({
         const ids = effIds.slice();
         if (!ids.length) return;
         setBusy(true);
-        apiPost('/delete', { ids, mode: 'trash' }).then(res => {
+        apiPost('/delete', { ids, mode: 'trash', respectPinned: true }).then(res => {
           const results = (res && res.results) || [];
           const ok = results.filter(x => x.ok);
           const skipped = results.filter(x => !x.ok);
@@ -395,7 +397,7 @@ window.__ModuleLoader__.load({
             const child = r.origin === 'subagent' || r.origin === 'side' || !!r.parentSessionId;
             const id = r.sessionId;
             return h('label', { key: id, className: 'sd-row' + (r.deletable ? '' : ' off') + (selected.has(id) ? ' sel' : '') },
-              h('input', { type: 'checkbox', disabled: !r.deletable, checked: selected.has(id), onChange: () => toggle(id) }),
+              h('input', { type: 'checkbox', disabled: !r.deletable || r.pinned, checked: selected.has(id), onChange: () => toggle(id) }),
               h('span', { className: 'sd-row-title', title: id }, r.blank ? t('tag.blank') : (r.title || id)),
               h('span', { className: 'sd-row-tags' },
                 r.archived && h('i', { className: 'sd-tag' }, t('tag.archived')),

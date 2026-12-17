@@ -67,7 +67,8 @@ function registerRoutes(ctx, config) {
             const mode = body && body.mode === 'purge' ? 'purge' : 'trash'
             const ids = Array.isArray(body && body.ids) ? body.ids.filter(x => typeof x === 'string') : []
             if (ids.length === 0 || ids.length > 500) return json(res, 400, { error: 'bad-ids' })
-            return json(res, 200, { results: await batchDelete(ctx, config, ids, mode) })
+            const respectPinned = !!(body && body.respectPinned)
+            return json(res, 200, { results: await batchDelete(ctx, config, ids, mode, respectPinned) })
           }
           if (sub === 'restore') return json(res, 200, await restoreEntry(ctx, String(body && body.entry || '')))
           if (sub === 'purge-trash') return json(res, 200, await purgeTrash(ctx, body && body.entry ? String(body.entry) : null))
@@ -325,7 +326,7 @@ function expandCascade(rows, ids) {
   const seen = new Set()
   const stack = Array.from(new Set(ids))
   while (stack.length) {
-    const id = stack.pop()
+    const id = stack.shift() // 保持请求顺序（结果与勾选顺序一致，v1.9.0）
     if (seen.has(id)) continue
     seen.add(id)
     out.push(id)
@@ -334,28 +335,36 @@ function expandCascade(rows, ids) {
   return out
 }
 
-async function batchDelete(ctx, config, rawIds, mode) {
+async function batchDelete(ctx, config, rawIds, mode, respectPinned) {
   const roots = await resolveRoots(ctx)
   // 列表一次取齐：级联集合与“存在性”判定共用（v1.8.0 not-found）
   let rows = []
   try { rows = (await listSessions(ctx)).items || [] } catch {}
   const known = new Set(rows.map(r => r.sessionId))
+  // 置顶保护（v1.9.0）：面板批量带 respectPinned 时拒绝置顶会话，单条删除不受限
+  const pinned = new Set(rows.filter(r => r.pinned).map(r => r.sessionId))
   const ids = expandCascade(rows, rawIds)
   const trash = trashRoot(roots.home)
   if (mode === 'trash') await fsp.mkdir(trash, { recursive: true, mode: 0o700 })
-  const results = []
-  for (const id of ids) {
-    try {
-      results.push(await deleteOne(ctx, roots, trash, id, mode, known))
-    } catch (error) {
-      results.push({ sessionId: id, ok: false, reason: error && error.reason || 'io-error', message: String(error && error.message || error) })
+  // 并发 5 路（v1.9.0 修卡死）：串行时整批挂在一个请求里——回收站通道每条一个
+  // PowerShell 冷启动（最长 60s 超时），常驻会话还要等 detach 收尾。结果按下标写回。
+  const results = new Array(ids.length)
+  let next = 0
+  const worker = async () => {
+    while (next < ids.length) {
+      const i = next++
+      const id = ids[i]
+      try { results[i] = await deleteOne(ctx, roots, trash, id, mode, known, respectPinned, pinned) }
+      catch (error) { results[i] = { sessionId: id, ok: false, reason: error && error.reason || 'io-error', message: String(error && error.message || error) } }
     }
   }
+  await Promise.all(Array.from({ length: Math.min(5, ids.length) }, worker))
   return results
 }
 
-async function deleteOne(ctx, roots, trash, id, mode, known) {
+async function deleteOne(ctx, roots, trash, id, mode, known, respectPinned, pinned) {
   if (!ID_RE.test(id)) throw mkError('invalid-id')
+  if (respectPinned && pinned && pinned.has(id)) throw mkError('pinned')
 
   // live guards — refuse, never stop
   const agent = ctx.agents.get(id)
@@ -404,7 +413,7 @@ async function deleteOne(ctx, roots, trash, id, mode, known) {
         } catch {}
         if (!toOsBin && process.platform === 'win32') toOsBin = await winRecycleDir(dir)
         if (toOsBin) { moved.push('recycle-bin'); continue }
-        const dest = await uniqueDest(trash, `${id}--${Date.now()}`)
+        const dest = await uniqueDest(trash, `${id}--${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
         await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 })
         await renameRetry(dir, dest)
         await fsp.writeFile(path.join(dest, 'delete-meta.json'), JSON.stringify({
@@ -444,7 +453,7 @@ async function deleteOne(ctx, roots, trash, id, mode, known) {
   // make live pages drop the row without a refresh
   try { ctx.emit('api-session/removed', id) } catch {}
 
-  await audit(trash, { ts: Date.now(), id, mode, ok: !lastError, moved, removed, projcache, unarchived, error: lastError ? String(lastError.message || lastError) : null })
+  await auditLine(trash, { ts: Date.now(), id, mode, ok: !lastError, moved, removed, projcache, unarchived, error: lastError ? String(lastError.message || lastError) : null })
 
   return {
     sessionId: id,
@@ -495,7 +504,14 @@ async function uniqueDest(base, name) {
   }
 }
 
-async function audit(trash, line) {
+// 审计写入串行化（v1.9.0）：并发删除时保每行完整；队列失败吞掉，不影响删除本身
+let auditChain = Promise.resolve()
+function auditLine(trash, line) {
+  auditChain = auditChain.then(() => auditWrite(trash, line)).catch(() => {})
+  return auditChain
+}
+
+async function auditWrite(trash, line) {
   try {
     await fsp.mkdir(trash, { recursive: true, mode: 0o700 })
     await fsp.appendFile(path.join(trash, 'deleted.jsonl'), JSON.stringify(line) + '\n', 'utf8')

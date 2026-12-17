@@ -308,6 +308,41 @@ const mod = await import(PLUGIN_URL)
   check('J3 无归属回退 null（客户端按 cwd 末段兜底）', row(ids.r1)?.workspaceId === null && row(ids.r1)?.cwd === 'C:\\proj\\a')
 }
 
+
+// === K. 并发批量 purge：顺序保持与耗时（1.9.0 卡死修复回归） ===
+{
+  const ctx = makeCtx()
+  mod.apply(ctx, {})
+  const h = ctx.webServer._handler
+  const targets = [ids.p1, ids.c1, ids.c2, ids.o1, ids.r1, ids.s1, ids.a1, ids.a2]
+  for (const id of targets) { await fsp.mkdir(dirOf(id), { recursive: true }); await fsp.writeFile(fileOf(id), '{"h":1}\n', 'utf8') }
+  const t = Date.now()
+  const r = await call(h, req('POST', '/delete', { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: targets, mode: 'purge' }) }))
+  const el = Date.now() - t
+  const out = r.json?.results || []
+  check('K1 8 条并发结果顺序与请求一致', out.length === 8 && out.every((x, i) => x.sessionId === targets[i]))
+  check('K2 running/占用 并发下仍各自拒绝', out.find(x => x.sessionId === ids.r1)?.ok === false && out.find(x => x.sessionId === ids.a1)?.reason === 'active' && out.find(x => x.sessionId === ids.a2)?.reason === 'active')
+  check('K3 正常 5 条全部删除成功', [ids.p1, ids.c1, ids.c2, ids.o1, ids.s1].every(id => out.find(x => x.sessionId === id)?.ok === true))
+  check('K4 批量 8 条含 detach 等待在 3s 内完成（并发生效）', el < 3000, el + 'ms')
+}
+
+// === L. 置顶守卫（1.9.0）：批量拒绝、单条可删 ===
+{
+  const ctx = makeCtx()
+  ctx.workspaceRegistry.pinnedSessionIds = [ids.o1]
+  mod.apply(ctx, {})
+  const h = ctx.webServer._handler
+  await fsp.mkdir(dirOf(ids.o1), { recursive: true })
+  await fsp.writeFile(fileOf(ids.o1), '{"h":1}\n', 'utf8')
+  const lb = await call(h, req('GET', '/sessions'))
+  const orow = (lb.json?.items || []).find(x => x.sessionId === ids.o1)
+  check('L1 置顶行带 pinned=true（客户端据此禁勾选）', orow?.pinned === true)
+  const r1 = await call(h, req('POST', '/delete', { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [ids.o1], mode: 'trash', respectPinned: true }) }))
+  check('L2 批量 respectPinned → 拒绝 pinned 且不触碰磁盘', r1.json?.results?.[0]?.ok === false && r1.json?.results?.[0]?.reason === 'pinned' && await fsp.stat(dirOf(ids.o1)).then(() => true, () => false))
+  const r2 = await call(h, req('POST', '/delete', { headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [ids.o1], mode: 'trash' }) }))
+  check('L3 单条（无标志）仍可删除置顶（回收站通道）', r2.json?.results?.[0]?.ok === true && await fsp.stat(dirOf(ids.o1)).then(() => false, () => true))
+}
+
 /* ------------------------------ teardown ------------------------------ */
 await fsp.rm(home, { recursive: true, force: true }).catch(() => {})
 
