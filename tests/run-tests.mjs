@@ -309,6 +309,21 @@ const mod = await import(PLUGIN_URL)
 }
 
 
+// === J2. 路径回退（1.9.1：账本未登记的会话按 cwd 归组，修「同一目录拆两组」） ===
+{
+  const ctx = makeCtx()
+  ctx.workspaceRegistry.list = () => [
+    { id: 'ws-x', title: 'Project X', path: 'C:\\PROJ\\a\\', sessionIds: [ids.p1] },
+    { id: 'ws-y', title: 'Other', path: 'D:\\elsewhere', sessionIds: [] },
+  ]
+  mod.apply(ctx, {})
+  const r = await call(ctx.webServer._handler, req('GET', '/sessions'))
+  const rows = r.json?.items || []
+  const row = id => rows.find(x => x.sessionId === id)
+  check('J4 账本未登记会话按 cwd 归一化命中工作区', row(ids.r1)?.workspaceId === 'ws-x' && row(ids.c1)?.workspaceId === 'ws-x')
+  check('J5 已登记会话仍走账本优先', row(ids.p1)?.workspaceId === 'ws-x' && row(ids.p1)?.workspaceTitle === 'Project X')
+}
+
 // === K. 并发批量 purge：顺序保持与耗时（1.9.0 卡死修复回归） ===
 {
   const ctx = makeCtx()

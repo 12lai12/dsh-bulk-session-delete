@@ -209,7 +209,7 @@ async function listSessions(ctx) {
     let reason = ''
     if (running) reason = 'running'
     else if (resident) reason = 'resident'
-    const w = ws.get(id)
+    const w = ws.map.get(id) || (it.cwd ? ws.byPath.get(normWsPath(it.cwd)) : null)
     return {
       sessionId: id,
       title: it.blank ? '' : title,
@@ -236,11 +236,13 @@ async function listSessions(ctx) {
 
 function safeArr(v) { return Array.isArray(v) ? v : [] }
 
-// 工作区归属（v1.8.0）：以宿主 workspaceRegistry 实体为准（sessionIds 已滤死记录），
-// defaultWorkspaceId 从 workspace domain 的 global state 读取；任何一环缺失都静默回退，
-// 客户端会退回按 cwd 末段分组。
+// 工作区归属（v1.8.0，v1.9.1 修「同一目录拆两组」）：先查 domain 的 sessionIds 账本，
+// 未登记的会话再按 cwd 与工作区实体 path 归一化比对兜底（老会话可能不在账本里，
+// 侧栏本来就按路径分组，这里对齐）。defaultWorkspaceId 取自 workspace domain global。
+function normWsPath(p) { return String(p).replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase() }
 function workspaceHints(ctx) {
   const map = new Map()
+  const byPath = new Map()
   let defaultId = null
   try {
     const d = ctx.storageDomain && ctx.storageDomain.get && ctx.storageDomain.get('workspace')
@@ -252,12 +254,13 @@ function workspaceHints(ctx) {
     const list = reg && typeof reg.list === 'function' ? reg.list() : []
     for (const w of list || []) {
       const entry = { id: w.id, title: w.title || '', default: !!defaultId && w.id === defaultId }
+      if (w.path && !byPath.has(normWsPath(w.path))) byPath.set(normWsPath(w.path), entry)
       for (const sid of (typeof w.sessionIds === 'function' ? w.sessionIds() : w.sessionIds) || []) {
         if (!map.has(sid)) map.set(sid, entry)
       }
     }
   } catch {}
-  return map
+  return { map, byPath }
 }
 /* --------------------------------- deleting ------------------------------- */
 
