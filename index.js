@@ -29,6 +29,11 @@ import { execFile } from 'node:child_process'
 const API_PREFIX = '/api/session-delete'
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const MAX_BODY = 1024 * 1024
+// client-input errors map to 4xx instead of a blanket 500 (v1.8.0)
+const REASON_STATUS = {
+  'invalid-id': 400, 'no-meta': 400, 'bad-json': 400,
+  'body-too-large': 413, 'origin-exists': 409, 'storage-root-unknown': 503,
+}
 
 export const inject = [
   'webServer',
@@ -69,8 +74,9 @@ function registerRoutes(ctx, config) {
         }
         return json(res, 404, { error: 'not-found' })
       } catch (error) {
-        ctx.logger?.warn?.(`session-delete: ${String(error && error.stack || error)}`)
-        try { json(res, 500, { error: 'internal', message: String(error && error.message || error) }) } catch {}
+        const code = REASON_STATUS[error && error.reason] || 500
+        if (code >= 500) ctx.logger?.warn?.(`session-delete: ${String(error && error.stack || error)}`)
+        try { json(res, code, { error: code < 500 ? String(error.reason) : 'internal', message: String(error && error.message || error) }) } catch {}
       }
     },
   })
@@ -113,12 +119,14 @@ function readJson(req) {
     const chunks = []
     req.on('data', c => {
       size += c.length
-      if (size > MAX_BODY) { reject(new Error('body-too-large')); req.destroy() ; return }
+      if (size > MAX_BODY) { reject(mkError('body-too-large')); req.destroy(); return }
       chunks.push(c)
     })
     req.on('end', () => {
-      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}) }
-      catch (e) { reject(e) }
+      let parsed
+      try { parsed = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {} }
+      catch { return reject(mkError('bad-json')) }
+      resolve(parsed)
     })
     req.on('error', reject)
   })
@@ -164,6 +172,7 @@ function trashRoot(home) {
 
 async function listSessions(ctx) {
   const roots = await resolveRoots(ctx)
+  const ws = workspaceHints(ctx)
   const controller = ctx.get && ctx.get('sessionController')
   let items = []
   if (controller && typeof controller.list === 'function') {
@@ -199,6 +208,7 @@ async function listSessions(ctx) {
     let reason = ''
     if (running) reason = 'running'
     else if (resident) reason = 'resident'
+    const w = ws.get(id)
     return {
       sessionId: id,
       title: it.blank ? '' : title,
@@ -207,6 +217,9 @@ async function listSessions(ctx) {
       sizeBytes: snap && snap.sizeBytes || 0,
       cwd: it.cwd,
       origin: it.origin || null,
+      workspaceId: w ? w.id : null,
+      workspaceTitle: w ? w.title : null,
+      workspaceDefault: w ? !!w.default : false,
       parentSessionId: it.parentSessionId || (snap && snap.header && snap.header.parentSession) || null,
       running: !!running,
       resident,
@@ -222,6 +235,29 @@ async function listSessions(ctx) {
 
 function safeArr(v) { return Array.isArray(v) ? v : [] }
 
+// 工作区归属（v1.8.0）：以宿主 workspaceRegistry 实体为准（sessionIds 已滤死记录），
+// defaultWorkspaceId 从 workspace domain 的 global state 读取；任何一环缺失都静默回退，
+// 客户端会退回按 cwd 末段分组。
+function workspaceHints(ctx) {
+  const map = new Map()
+  let defaultId = null
+  try {
+    const d = ctx.storageDomain && ctx.storageDomain.get && ctx.storageDomain.get('workspace')
+    const g = d && d.global && (typeof d.global.get === 'function' ? d.global.get() : d.global)
+    if (g && typeof g.defaultWorkspaceId === 'string') defaultId = g.defaultWorkspaceId
+  } catch {}
+  try {
+    const reg = ctx.workspaceRegistry
+    const list = reg && typeof reg.list === 'function' ? reg.list() : []
+    for (const w of list || []) {
+      const entry = { id: w.id, title: w.title || '', default: !!defaultId && w.id === defaultId }
+      for (const sid of (typeof w.sessionIds === 'function' ? w.sessionIds() : w.sessionIds) || []) {
+        if (!map.has(sid)) map.set(sid, entry)
+      }
+    }
+  } catch {}
+  return map
+}
 /* --------------------------------- deleting ------------------------------- */
 
 class DelError extends Error { constructor(reason) { super(reason); this.reason = reason } }
@@ -274,9 +310,7 @@ async function renameRetry(src, dest, tries = 5, waitMs = 350) {
 }
 
 // 级联：勾了父对话就把它名下的子会话/侧聊一并纳入删除集合（子→父不级联）
-async function expandCascade(ctx, ids) {
-  let rows = []
-  try { rows = (await listSessions(ctx)).items || [] } catch { return Array.from(new Set(ids)) }
+function expandCascade(rows, ids) {
   const byId = new Map(rows.map(r => [r.sessionId, r]))
   const kids = new Map()
   for (const r of rows) {
@@ -301,14 +335,18 @@ async function expandCascade(ctx, ids) {
 }
 
 async function batchDelete(ctx, config, rawIds, mode) {
-  const ids = await expandCascade(ctx, rawIds)
   const roots = await resolveRoots(ctx)
+  // 列表一次取齐：级联集合与“存在性”判定共用（v1.8.0 not-found）
+  let rows = []
+  try { rows = (await listSessions(ctx)).items || [] } catch {}
+  const known = new Set(rows.map(r => r.sessionId))
+  const ids = expandCascade(rows, rawIds)
   const trash = trashRoot(roots.home)
   if (mode === 'trash') await fsp.mkdir(trash, { recursive: true, mode: 0o700 })
   const results = []
   for (const id of ids) {
     try {
-      results.push(await deleteOne(ctx, roots, trash, id, mode))
+      results.push(await deleteOne(ctx, roots, trash, id, mode, known))
     } catch (error) {
       results.push({ sessionId: id, ok: false, reason: error && error.reason || 'io-error', message: String(error && error.message || error) })
     }
@@ -316,7 +354,7 @@ async function batchDelete(ctx, config, rawIds, mode) {
   return results
 }
 
-async function deleteOne(ctx, roots, trash, id, mode) {
+async function deleteOne(ctx, roots, trash, id, mode, known) {
   if (!ID_RE.test(id)) throw mkError('invalid-id')
 
   // live guards — refuse, never stop
@@ -334,6 +372,11 @@ async function deleteOne(ctx, roots, trash, id, mode) {
   } catch { activity = [] }
   if (Array.isArray(activity) && activity.length > 0) throw mkError('active')
 
+  // locate every on-disk copy of this id (same id may exist under several slugs)
+  const dirs = await findDirs(ctx, roots, id)
+  // 既无磁盘目录、也不在任何列表里：诚实拒绝，不再先 archive 再清（v1.8.0，tester ISSUE-3）
+  if (dirs.length === 0 && !(known && known.has(id))) throw mkError('not-found')
+
   // hide the row first (works while the session still exists)
   let archivedNow = false
   try {
@@ -345,8 +388,6 @@ async function deleteOne(ctx, roots, trash, id, mode) {
     // already-archived / unknown ids do not veto the delete
   }
 
-  // locate every on-disk copy of this id (same id may exist under several slugs)
-  const dirs = await findDirs(ctx, roots, id)
   const moved = []
   const removed = []
   let lastError = null

@@ -64,6 +64,16 @@ window.__ModuleLoader__.load({
         'err.action': '操作失败：{m}',
         'note.root': '存储目录：',
         'days.unit': '天',
+        'ws.default': '默认工作区',
+        'ws.unknown': '(无路径)',
+        'confirm.runkids': '注意：其中 {n} 个运行中的子会话将被跳过并暂时留下，停止后可再单独清理。',
+        'reason.running': '运行中',
+        'reason.active': '界面占用',
+        'reason.resident': '未能卸载',
+        'reason.not-found': '不存在',
+        'reason.invalid-id': '非法 id',
+        'reason.io-error': '磁盘错误',
+        'reason.partial': '部分完成',
       },
       en: {
         'menu.entry': 'Bulk delete',
@@ -111,6 +121,16 @@ window.__ModuleLoader__.load({
         'err.action': 'Action failed: {m}',
         'note.root': 'Storage root: ',
         'days.unit': 'd',
+        'ws.default': 'Default workspace',
+        'ws.unknown': '(no path)',
+        'confirm.runkids': ' Note: {n} running child sessions will be skipped and remain until you clean them up after they stop.',
+        'reason.running': 'running',
+        'reason.active': 'held by UI',
+        'reason.resident': 'not unloaded',
+        'reason.not-found': 'not found',
+        'reason.invalid-id': 'invalid id',
+        'reason.io-error': 'disk error',
+        'reason.partial': 'partial',
       },
     };
 
@@ -150,6 +170,14 @@ window.__ModuleLoader__.load({
       const s = String(p).replace(/[\\/]+$/, '');
       const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
       return i >= 0 ? s.slice(i + 1) : s;
+    }
+    // v1.8.0 分组改用宿主工作区实体（workspaceId/title），无归属才回退 cwd 末段；
+    // 分组键与显示标签分离，未知目录一项也能真正命中无 cwd 的行
+    function groupKey(r) { return r.workspaceId ? 'ws:' + r.workspaceId : (r.cwd ? 'cwd:' + baseName(r.cwd) : '(?)'); }
+    function groupLabel(r, t) {
+      if (r.workspaceId) return r.workspaceDefault ? t('ws.default') : (r.workspaceTitle || r.workspaceId);
+      if (r.cwd) return baseName(r.cwd);
+      return t('ws.unknown');
     }
     function apiGet(path) {
       return fetch(API + path, { method: 'GET', credentials: 'same-origin' })
@@ -236,11 +264,12 @@ window.__ModuleLoader__.load({
       const workspaces = React.useMemo(() => {
         const m = new Map();
         for (const r of rows) {
-          const k = r.cwd ? baseName(r.cwd) : '(?)';
-          m.set(k, (m.get(k) || 0) + 1);
+          const k = groupKey(r);
+          if (!m.has(k)) m.set(k, { label: groupLabel(r, t), n: 0 });
+          m.get(k).n++;
         }
-        return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
-      }, [rows]);
+        return Array.from(m.entries()).map(([k, v]) => [k, v.label, v.n]).sort((a, b) => b[2] - a[2]);
+      }, [rows, t]);
 
       // 父子关系与可删集合：级联计数、孤儿判定、字节统计共用
       const rowTree = React.useMemo(() => {
@@ -272,7 +301,7 @@ window.__ModuleLoader__.load({
           // 子会话/侧聊一律不单列（随父级联删除）；仅父已不在的孤儿子会话保留单独可见、可删
           if (child && r.parentSessionId && rowTree.ids.has(r.parentSessionId) && r.parentSessionId !== r.sessionId) return false;
           if (onlyArchived && !r.archived) return false;
-          if (ws && !(r.cwd && baseName(r.cwd) === ws)) return false;
+          if (ws && groupKey(r) !== ws) return false;
           if (useDays && now - r.updatedAt < days * 86400000) return false;
           if (q) {
             const hay = ((r.title || '') + ' ' + (r.sessionId || '')).toLowerCase();
@@ -293,6 +322,12 @@ window.__ModuleLoader__.load({
         return Array.from(s);
       }, [selInView, rowTree]);
       const cascadeN = effIds.length - selInView.length;
+      // 勾选项的可级联子孙里，不可删（运行中/占用）者宿主会跳过并留下——确认框如实预告
+      const runKidsN = React.useMemo(() => {
+        let n = 0;
+        for (const id of selInView) for (const c of descendantsOf(id)) if (!rowTree.del.has(c)) n++;
+        return n;
+      }, [selInView, rowTree]);
       const selBytes = React.useMemo(() => {
         let sum = 0;
         for (const id of effIds) sum += rowTree.bytes.get(id) || 0;
@@ -345,7 +380,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'sd-ck' }, h('input', { type: 'checkbox', checked: onlyArchived, onChange: e => setOnlyArchived(e.target.checked) }), t('filter.onlyArchived')),
           h('select', { className: 'sd-inp sd-ws', value: ws, onChange: e => setWs(e.target.value) },
             h('option', { value: '' }, t('filter.allWs')),
-            workspaces.map(([k, n]) => h('option', { key: k, value: k }, k + ' (' + n + ')'))),
+            workspaces.map(([k, label, n]) => h('option', { key: k, value: k }, label + ' (' + n + ')'))),
           h('button', { className: 'sd-btn', onClick: () => setSelected(new Set(selectableIds)) }, t('sel.all')),
           h('button', { className: 'sd-btn', onClick: () => setSelected(new Set()) }, t('sel.none')),
           h('select', { className: 'sd-inp', value: sortDesc ? 'desc' : 'asc', onChange: e => setSortDesc(e.target.value === 'desc') },
@@ -390,7 +425,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'sd-modal-title' }, t('confirm.title')),
           h('div', { className: 'sd-modal-desc' },
             t('confirm.trash', { n: effIds.length }),
-            cascadeN ? ' ' + t('confirm.cascade', { m: cascadeN }) : null),
+            cascadeN ? ' ' + t('confirm.cascade', { m: cascadeN }) : null,
+            runKidsN ? h('div', { className: 'sd-warn-line' }, t('confirm.runkids', { n: runKidsN })) : null),
           h('div', { className: 'sd-modal-foot' },
             h('button', { className: 'sd-btn', onClick: () => setConfirmOpen(false) }, t('action.cancel')),
             h('button', {
@@ -404,7 +440,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: 'sd-err' }, result.error)
             : h('div', { className: 'sd-modal-desc' },
                 t('result.ok', { n: result.ok }), ' · ', t('result.skip', { n: result.skip }),
-                Object.keys(result.reasons || {}).length ? ' — ' + Object.entries(result.reasons).map(([k, v]) => k + '×' + v).join(', ') : '',
+                Object.keys(result.reasons || {}).length ? ' — ' + Object.entries(result.reasons).map(([k, v]) => t('reason.' + k) + '×' + v).join(', ') : '',
                 h('br'), t('result.note')),
           h('div', { className: 'sd-modal-foot' },
             h('button', { className: 'sd-btn primary', onClick: () => setResult(null) }, t('action.close'))))) : null;
@@ -500,6 +536,7 @@ window.__ModuleLoader__.load({
 .sd-row-tags{display:flex;gap:4px;flex-wrap:wrap}
 .sd-tag{font-style:normal;font-size:12px;color:color-mix(in srgb,currentColor 60%,transparent);border:.5px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:6px;padding:0 5px;white-space:nowrap}
 .sd-tag.warn{color:light-dark(#b58900,#e0b34d);border-color:color-mix(in srgb,currentColor 40%,transparent)}
+.sd-warn-line{margin-top:6px;color:light-dark(#b58900,#e0b34d)}
 .sd-actions{display:flex;align-items:center;gap:14px;padding:12px 20px;flex-wrap:wrap}
 .sd-counts{color:color-mix(in srgb,currentColor 72%,transparent);flex:1;min-width:0}
 .sd-btn{font:inherit;font-size:14px;font-weight:500;background:light-dark(#fafafa,#1b1b1c);color:light-dark(#222,#eee);border:.5px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:8px;padding:6px 14px;cursor:pointer;box-sizing:border-box}
