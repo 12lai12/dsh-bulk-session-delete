@@ -1,0 +1,49 @@
+{
+  "name": "dsh-bulk-session-delete",
+  "version": "1.7.0",
+  "type": "module",
+  "description": "真正删除 DSH 历史对话：单条或批量，删除即入 Windows 系统回收站、可随时还原；父子对话级联清理；界面与官方组件同风格。",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/12lai12/dsh-bulk-session-delete.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "session",
+    "delete",
+    "recycle-bin"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.2"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

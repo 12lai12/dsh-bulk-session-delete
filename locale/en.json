@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-bulk-session-delete",
+    "description": "Delete a single session from its “…” or right-click menu, or bulk-delete by idle time, project and archived state from the panel. Deleted sessions go to the system Recycle Bin and can be restored; deleting a parent session also removes its child and side sessions. Running sessions are protected from forced deletion."
+  }
+}
