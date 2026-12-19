@@ -53,7 +53,10 @@ function registerRoutes(ctx, config) {
   const disposer = ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
-    auth: 'anonymous',
+    // v1.9.2：接入宿主路由准入（与官方 /api 通道同款 auth:'required'，见 dsh-client-connection
+    // 的 register：宿主 authorize 链验凭据、无凭证 401/503）。下方 admit() 的同源围栏
+    // 保留为纵深防御。
+    auth: 'required',
     handler: async (req, res) => {
       try {
         if (!admit(req, expected)) return json(res, 403, { error: 'cross-origin' })
@@ -97,7 +100,7 @@ function originHosts(ctx) {
   return hosts
 }
 
-/** anonymous routes stay same-origin-only: check Origin/Host ourselves */
+/** defense in depth: same-origin fence on top of the host admission (v1.9.2) */
 function admit(req, expected) {
   const host = req.headers.host
   if (!host || !expected.has(host)) return false

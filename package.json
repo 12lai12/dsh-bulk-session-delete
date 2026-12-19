@@ -1,6 +1,6 @@
 {
   "name": "dsh-bulk-session-delete",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "type": "module",
   "description": "真正删除 DSH 历史对话：单条或批量，删除即入 Windows 系统回收站、可随时还原；父子对话级联清理；界面与官方组件同风格。",
   "exports": {

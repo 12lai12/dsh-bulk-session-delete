@@ -84,7 +84,7 @@ function makeCtx(opts = {}) {
     },
     webServer: {
       _handler: null,
-      register(spec) { ctx.webServer._handler = spec.handler; return () => { ctx.webServer._handler = null } },
+      register(spec) { ctx.webServer._handler = spec.handler; ctx.webServer._spec = spec; return () => { ctx.webServer._handler = null } },
       getOrigin: () => 'http://' + HOST,
     },
     sessionPersistence: {
@@ -322,6 +322,14 @@ const mod = await import(PLUGIN_URL)
   const row = id => rows.find(x => x.sessionId === id)
   check('J4 账本未登记会话按 cwd 归一化命中工作区', row(ids.r1)?.workspaceId === 'ws-x' && row(ids.c1)?.workspaceId === 'ws-x')
   check('J5 已登记会话仍走账本优先', row(ids.p1)?.workspaceId === 'ws-x' && row(ids.p1)?.workspaceTitle === 'Project X')
+}
+
+// === M. 宿主路由准入（1.9.2 目录披露合规） ===
+{
+  const ctx = makeCtx()
+  mod.apply(ctx, {})
+  check('M1 路由声明 auth:required（接入宿主 webserver/authorize 准入）', ctx.webServer._spec?.auth === 'required')
+  check('M2 前缀路由形态不变', ctx.webServer._spec?.kind === 'prefix' && ctx.webServer._spec?.path === '/api/session-delete')
 }
 
 // === K. 并发批量 purge：顺序保持与耗时（1.9.0 卡死修复回归） ===
